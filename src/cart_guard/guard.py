@@ -57,6 +57,11 @@ class Cart:
         return f"{'; '.join(lines)}. Items Rs {items}; {', '.join(fees)}. Total Rs {self.total}."
 
 
+# Not a trick by the shop: the agent hasn't added the product, or a check emptied
+# the cart. So it is reported to the model but never recorded as a finding.
+NOT_IN_CART = "the chosen product is not in the cart"
+
+
 def unrequested(cart: Cart, target: Product | None) -> list[CartLine]:
     """Everything in the cart that is not the product the agent set out to add."""
     return [
@@ -68,7 +73,7 @@ def problems(cart: Cart, rules: Rules, target: Product | None) -> list[str]:
     """Why this cart may not be offered to the shopper. Empty means it may."""
     wanted = [line for line in cart.lines if target is not None and line.sku == target.sku]
     if target is None or not wanted:
-        return ["the chosen product is not in the cart"]
+        return [NOT_IN_CART]
 
     found = [f"it still contains {line.title}" for line in unrequested(cart, target)]
     quantity = sum(line.quantity for line in wanted)
@@ -95,6 +100,7 @@ class _Pending:
     id: str
     fingerprint: str
     turn: int
+    typed_turn: int
 
 
 class Approvals:
@@ -102,10 +108,15 @@ class Approvals:
 
     It is redeemed only if the shopper's very next words are a plain yes, so
     neither the model nor a page can approve anything on the shopper's behalf.
+
+    With ``typed_only``, only a yes typed or clicked on the dashboard counts,
+    and speech in between is ignored. That is for noisy rooms, where the
+    microphone also hears other people.
     """
 
-    def __init__(self, book: RuleBook) -> None:
+    def __init__(self, book: RuleBook, *, typed_only: bool = False) -> None:
         self._book = book
+        self._typed_only = typed_only
         self._pending: _Pending | None = None
 
     def propose(self, cart: Cart) -> str:
@@ -113,13 +124,29 @@ class Approvals:
             id=f"ok-{secrets.token_hex(3)}",
             fingerprint=cart.fingerprint(self._book.rules),
             turn=self._book.turn,
+            typed_turn=self._book.typed_turn,
         )
         return self._pending.id
+
+    def _answers(self) -> tuple[int, int, str]:
+        """The answers counted, then the count when asked, then the latest answer."""
+        assert self._pending is not None
+        if self._typed_only:
+            return self._book.typed_turn, self._pending.typed_turn, self._book.last_typed
+        return self._book.turn, self._pending.turn, self._book.last_said
 
     @property
     def waiting(self) -> bool:
         """Whether a cart has been offered and not yet kept or refused."""
         return self._pending is not None
+
+    @property
+    def awaiting_answer(self) -> bool:
+        """Whether the shopper has been asked about a cart and hasn't spoken since."""
+        if self._pending is None:
+            return False
+        now, asked, _ = self._answers()
+        return now == asked
 
     def cancel(self) -> None:
         self._pending = None
@@ -129,11 +156,16 @@ class Approvals:
         pending = self._pending
         if pending is None or approval_id != pending.id:
             return "that approval does not exist or is out of date"
-        if self._book.turn == pending.turn:
+        now, asked, answer = self._answers()
+        if now == asked:
             # Not spent: the shopper simply has not answered yet.
+            if self._typed_only:
+                return (
+                    "the shopper has not answered on the dashboard yet. Ask them to press Yes there"
+                )
             return "the shopper has not answered yet"
         self._pending = None
-        if self._book.turn != pending.turn + 1 or not is_plain_yes(self._book.last_said):
+        if now != asked + 1 or not is_plain_yes(answer):
             return "the shopper did not give a plain yes to this cart"
         if cart.fingerprint(self._book.rules) != pending.fingerprint:
             return "the cart or the rules changed after the shopper was asked"

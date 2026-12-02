@@ -27,6 +27,20 @@ from winrt.windows.storage.streams import DataReader
 # What the Windows voices produce natively.
 _TTS_SAMPLE_RATE = 16_000
 
+# Whisper writes plausible sentences for noise ("Thank you.", "Bye guys."). It
+# also reports how unsure it is, so text it was guessing is dropped.
+_MAX_NO_SPEECH_PROB = 0.5
+_MIN_AVG_LOGPROB = -1.0
+
+# The words a shopper uses most. Without this, the small model heard a recorded
+# "Yes, keep it." as "Skip it" or "Escape it", so a spoken yes never counted.
+# Tested on silence, hiss, hum and background talk: none of them became a yes.
+_VOCABULARY = "Shopping for headphones. Yes, keep it. No. Falcon, Orbit, Maple, Cedar. Rupees."
+
+
+def installed_voices() -> list[str]:
+    return [voice.display_name for voice in SpeechSynthesizer.all_voices]
+
 
 @functools.cache
 def load_whisper(model: str) -> WhisperModel:
@@ -53,10 +67,21 @@ class WhisperSTT(stt.STT):
 
     def _transcribe(self, wav: bytes) -> str:
         segments, _ = load_whisper(self._model_name).transcribe(
-            io.BytesIO(wav), language=self._language, beam_size=1
+            io.BytesIO(wav),
+            language=self._language,
+            beam_size=1,
+            vad_filter=True,
+            # Each utterance stands alone, so one invented line can't seed the next.
+            condition_on_previous_text=False,
+            initial_prompt=_VOCABULARY,
         )
         # `segments` is a generator: the decoding happens here.
-        return " ".join(segment.text.strip() for segment in segments)
+        return " ".join(
+            segment.text.strip()
+            for segment in segments
+            if segment.no_speech_prob < _MAX_NO_SPEECH_PROB
+            and segment.avg_logprob > _MIN_AVG_LOGPROB
+        )
 
     async def _recognize_impl(
         self,
@@ -80,10 +105,9 @@ class WindowsTTS(tts.TTS):
             sample_rate=_TTS_SAMPLE_RATE,
             num_channels=1,
         )
-        installed = list(SpeechSynthesizer.all_voices)
-        match = [v for v in installed if voice.lower() in v.display_name.lower()]
+        match = [v for v in SpeechSynthesizer.all_voices if voice.lower() in v.display_name.lower()]
         if not match:
-            names = ", ".join(v.display_name for v in installed)
+            names = ", ".join(installed_voices())
             raise ValueError(f"TTS_VOICE '{voice}' is not installed. Windows has: {names}")
         self._voice = match[0]
 

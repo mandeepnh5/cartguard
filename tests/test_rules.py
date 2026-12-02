@@ -147,3 +147,60 @@ def test_no_budget_is_needed_if_none_was_mentioned_or_it_was_lifted():
     book.hear("there's no budget")
     book.update(drop="budget")
     assert book.unrecorded is None
+
+
+@pytest.mark.parametrize(
+    ("text", "number"),
+    [
+        ("a thousand rupees", 1000),
+        ("two lakhs", 200000),
+        ("1.5 lakh", 150000),
+        ("2.5k", 2500),
+        ("1.5 crore", 15000000),
+    ],
+)
+def test_indian_ways_of_saying_amounts(text, number):
+    assert number in numbers_in(text)
+
+
+def test_null_means_unchanged():
+    """Providers that enforce strict tool schemas send null for every field left as is."""
+    book = _book("wireless headphones under 3000")
+    book.update(product="wireless headphones", max_total=3000)
+    rules = book.update(
+        product=None, max_total=None, brands=None, excluded_brands=None, quantity=None, drop=None
+    )
+    assert (rules.version, rules.max_total, rules.product) == (1, 3000, "wireless headphones")
+
+
+@pytest.mark.parametrize(
+    ("said", "problem"),
+    [
+        ("Actually, I only want Falcon.", "only Falcon"),
+        ("just the Falcon please", "only Falcon"),
+        ("Falcon only", "only Falcon"),
+        ("Anything but Orbit, please.", "ruled out Orbit"),
+        ("not Orbit", "ruled out Orbit"),
+        ("Is the Falcon any good?", None),
+        ("Orbit sounds nice", None),
+    ],
+)
+def test_a_stated_brand_wish_must_be_recorded(said, problem):
+    """Seen live: "Actually, I only want Falcon" was never recorded, and the
+    model went on to offer an Orbit."""
+    book = _book("wireless headphones under 3000")
+    book.update(product="wireless headphones", max_total=3000)
+    book.hear(said)
+    found = book.unrecorded_brand({"Falcon", "Orbit", "Maple"})
+    assert (found is None) if problem is None else (problem in found)
+
+
+def test_a_recorded_brand_wish_clears_the_check():
+    book = _book("wireless headphones under 3000")
+    book.update(product="wireless headphones", max_total=3000)
+    book.hear("Actually, I only want Falcon.")
+    book.update(brands=["Falcon"])
+    assert book.unrecorded_brand({"Falcon", "Orbit"}) is None
+    book.hear("anything but Orbit")
+    book.update(excluded_brands=["Orbit"])
+    assert book.unrecorded_brand({"Falcon", "Orbit"}) is None

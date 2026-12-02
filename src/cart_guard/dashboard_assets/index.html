@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CartGuard</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">&#x1F6E1;</span>
+      <h1>CartGuard</h1>
+    </div>
+    <div class="status" id="status" role="status" aria-live="polite">Connecting&hellip;</div>
+    <div class="model" id="model"></div>
+  </header>
+
+  <main class="layout">
+    <section class="panel conversation" aria-labelledby="conversation-title">
+      <h2 id="conversation-title">Conversation</h2>
+      <p class="hint" id="hint">Speak into your microphone, or type below. The shop opens in its own Edge window.</p>
+      <ol class="messages" id="messages" aria-live="polite"></ol>
+      <form class="composer" id="composer" autocomplete="off">
+        <label class="sr-only" for="message">Type a message</label>
+        <input id="message" name="message" maxlength="500" placeholder="Type instead of speaking&hellip;">
+        <button type="submit">Send</button>
+      </form>
+      <div class="quick" id="quick" hidden>
+        <span id="quick-label">Scout is waiting for your answer:</span>
+        <button type="button" data-say="Yes, keep it.">Yes, keep it</button>
+        <button type="button" class="secondary" data-say="No, don't keep it.">No</button>
+      </div>
+      <p class="error" id="error" role="alert" hidden></p>
+    </section>
+
+    <aside class="side">
+      <section class="panel" aria-labelledby="rules-title">
+        <h2 id="rules-title">Your rules</h2>
+        <p id="rules" class="muted">Nothing recorded yet. Say what you want and your budget.</p>
+        <p class="small">Only your own words can change these. A web page can't.</p>
+      </section>
+
+      <section class="panel" aria-labelledby="cart-title">
+        <div class="row">
+          <h2 id="cart-title">Cart</h2>
+          <span class="badge" id="cart-status">Empty</span>
+        </div>
+        <ul class="lines" id="cart-lines"></ul>
+        <ul class="fees" id="cart-fees"></ul>
+        <p class="total" id="cart-total"></p>
+        <p class="small" id="receipt"></p>
+      </section>
+
+      <section class="panel" aria-labelledby="caught-title">
+        <h2 id="caught-title">What CartGuard caught</h2>
+        <ul class="caught" id="caught"></ul>
+        <p class="muted" id="nothing-caught">Nothing yet.</p>
+      </section>
+
+      <section class="panel demo" aria-labelledby="demo-title">
+        <h2 id="demo-title">Demo shop</h2>
+        <p class="small">A test shop with invented products. It is set to play these tricks:</p>
+        <ul class="tags" id="tricks"></ul>
+        <p class="small">CartGuard stops at the cart. It never pays or places an order.</p>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

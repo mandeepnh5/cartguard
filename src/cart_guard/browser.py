@@ -10,6 +10,7 @@ The selectors below fit the bundled test shop. Another shop needs its own.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
@@ -84,6 +85,7 @@ class ShopBrowser:
         self._page: Page | None = None
         self._controls: dict[str, tuple[Control, ElementHandle]] = {}
         self._next_ref = 0
+        self._panel: list[object] | None = None
 
     @staticmethod
     def _origin_of(url: str) -> tuple[str, str]:
@@ -111,7 +113,9 @@ class ShopBrowser:
             await context.route("**/*", self._filter_request)
             self._page = await context.new_page()
             # Only the one window the shopper is watching may exist.
-            context.on("page", lambda page: page.close())
+            context.on("page", self._close_extra_page)
+            # Each new page starts without the panel; put it back.
+            self._page.on("domcontentloaded", self._redraw_panel)
             await self._goto("/")
         except BaseException:
             await self.__aexit__()
@@ -134,10 +138,22 @@ class ShopBrowser:
         else:
             await route.continue_()
 
+    async def _close_extra_page(self, page: Page) -> None:
+        if page is not self._page:
+            await page.close()
+
+    async def _redraw_panel(self, _: Page) -> None:
+        if self._panel is not None:
+            # The page may navigate again before this runs; the next load redraws it.
+            with contextlib.suppress(Exception):
+                await self.page.evaluate(_PANEL_SCRIPT, self._panel)
+
     @property
     def page(self) -> Page:
-        if self._page is None:
-            raise BrowserError("the browser is not open")
+        if self._page is None or self._page.is_closed():
+            raise BrowserError(
+                "the shop window was closed. Tell the shopper to restart CartGuard to shop again"
+            )
         return self._page
 
     def _new_ref(self, prefix: str) -> str:
@@ -233,6 +249,10 @@ class ShopBrowser:
         await self.page.wait_for_load_state("domcontentloaded")
 
     # -- the cart -----------------------------------------------------------
+    @property
+    def on_cart_page(self) -> bool:
+        return urlsplit(self.page.url).path == "/cart"
+
     async def open_cart(self) -> None:
         await self._goto("/cart")
 
@@ -278,8 +298,10 @@ class ShopBrowser:
 
     # -- for the shopper ----------------------------------------------------
     async def show_panel(self, rules: str, notes: list[str]) -> None:
-        if not self._headless:
-            await self.page.evaluate(_PANEL_SCRIPT, [rules, notes])
+        """Show the rules and findings in the shop window. The page itself could
+        hide or imitate this panel; the dashboard is the display to trust."""
+        self._panel = [rules, list(notes)]
+        await self.page.evaluate(_PANEL_SCRIPT, self._panel)
 
     async def screenshot(self, path: str) -> None:
         await self.page.screenshot(path=path)

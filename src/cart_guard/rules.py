@@ -25,7 +25,14 @@ _TENS = {
         strict=True,
     )
 }
-_SCALES = {"hundred": 100, "thousand": 1_000, "lakh": 100_000}
+_SCALES = {
+    "hundred": 100,
+    "thousand": 1_000,
+    "lakh": 100_000,
+    "lakhs": 100_000,
+    "crore": 10_000_000,
+    "crores": 10_000_000,
+}
 
 _ANY_BRAND = re.compile(
     r"\b(any|all|other) brands?\b|\bbrand (doesn't|does not|don't) matter\b", re.I
@@ -60,15 +67,25 @@ def is_plain_yes(text: str) -> bool:
 
 
 def numbers_in(text: str) -> set[int]:
-    """Every whole number said, as digits ("3,000", "3k") or words ("three thousand")."""
+    """Every whole number said, as digits ("3,000", "3k", "1.5 lakh") or words
+    ("three thousand")."""
     text = _normalise(text).lower()
-    found = {
-        round(float(number.replace(",", "")) * (1_000 if thousands else 1))
-        for number, thousands in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*(k\b)?", text)
-    }
+    found = set()
+    for number, scale in re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*([a-z]+)?", text):
+        value = float(number.replace(",", ""))
+        multiplier = 1_000 if scale == "k" else _SCALES.get(scale, 1)
+        found.add(round(value * multiplier))
+        if multiplier != 1 and value.is_integer():
+            # The word after a number is not always its scale ("2 thousand-hour
+            # batteries"), so the bare number counts too.
+            found.add(int(value))
     total = current = 0
     active = False
-    for word in [*re.findall(r"[a-z]+", text), ""]:
+    words = re.findall(r"[a-z]+", text)
+    for index, word in enumerate([*words, ""]):
+        # "a thousand" means one thousand.
+        if word == "a" and index + 1 < len(words) and words[index + 1] in _SCALES:
+            word = "one"
         if word in _UNITS or word in _TENS:
             current += _UNITS.get(word, 0) + _TENS.get(word, 0)
             active = True
@@ -94,6 +111,15 @@ def _brand_mentions(text: str, brand: str) -> list[bool]:
         rf"(?:\w+\s+)?)?\b{re.escape(brand)}\b"
     )
     return [bool(m.group("no")) for m in re.finditer(pattern, _normalise(text), re.I)]
+
+
+def _asks_only_for(text: str, brand: str) -> bool:
+    """ "Only Falcon", "just the Falcon", "I only want Falcon", "Falcon only"."""
+    name = re.escape(brand)
+    pattern = (
+        rf"\b(?:only|just)\s+(?:(?:want|the|a|an|buy|get)\s+){{0,2}}{name}\b|\b{name}\s+only\b"
+    )
+    return bool(re.search(pattern, _normalise(text), re.I))
 
 
 @dataclass(frozen=True)
@@ -136,6 +162,9 @@ class RuleBook:
         self._enforce = enforce
         self._said: list[str] = []
         self._no_budget = False
+        # Messages typed on the dashboard, counted apart from everything heard.
+        self.typed_turn = 0
+        self.last_typed = ""
         # A change may rely on anything said since the last accepted change,
         # including the turn it was made in, but not on older, replaced wishes.
         self._changed_on_turn = 1
@@ -158,21 +187,46 @@ class RuleBook:
                 return "the shopper mentioned an amount, but no budget has been recorded"
         return None
 
-    def hear(self, text: str) -> None:
+    def unrecorded_brand(self, known: set[str]) -> str | None:
+        """A brand wish the shopper stated that the rules don't reflect yet.
+
+        Seen in a live test: after "Actually, I only want Falcon", the model never
+        recorded it and went on to offer an Orbit. Only clear wishes count ("only
+        Falcon", "not Orbit"), since merely naming a brand restricts nothing.
+        """
+        said = self._recent()
+        for brand in sorted(known):
+            name = brand.lower()
+            if _asks_only_for(said, brand) and name not in self.rules.brands:
+                return f"the shopper asked for only {brand}, but that hasn't been recorded"
+            mentions = _brand_mentions(said, brand)
+            if mentions and mentions[-1] and name not in self.rules.excluded_brands:
+                return f"the shopper ruled out {brand}, but that hasn't been recorded"
+        return None
+
+    def _recent(self) -> str:
+        """Everything said since the last accepted change, including its turn."""
+        return " . ".join(self._said[max(self._changed_on_turn, 1) - 1 :])
+
+    def hear(self, text: str, *, typed: bool = False) -> None:
         self._said.append(text)
         self.turn += 1
+        if typed:
+            self.typed_turn += 1
+            self.last_typed = text
 
     def update(
         self,
         *,
-        product: str = "",
-        max_total: int = 0,
+        product: str | None = None,
+        max_total: int | None = None,
         brands: list[str] | None = None,
         excluded_brands: list[str] | None = None,
-        quantity: int = 0,
-        drop: str = "none",
+        quantity: int | None = None,
+        drop: str | None = None,
     ) -> Rules:
         """Apply a change. Empty values mean "unchanged"; ``drop`` lifts a limit."""
+        max_total, quantity, drop = max_total or 0, quantity or 0, drop or "none"
         old = self.rules
         new = old
         if product:
@@ -205,7 +259,7 @@ class RuleBook:
         return self.rules
 
     def _require_said(self, old: Rules, new: Rules, drop: str) -> None:
-        said = " . ".join(self._said[max(self._changed_on_turn, 1) - 1 :])
+        said = self._recent()
         if drop == "budget" and not _ANY_BUDGET.search(_normalise(said)):
             raise RuleRefused("the shopper did not ask to remove the budget")
         if drop == "brands" and not _ANY_BRAND.search(_normalise(said)):

@@ -229,3 +229,105 @@ async def test_forgetting_to_record_the_budget_stops_the_shopping(tmp_path):
         only_product = ("set_rules", {"product": "wireless headphones"})
         assert "no budget" in await run.says("go on", only_product, ("check_cart", {}))
         assert not run.state.approvals.waiting
+
+
+async def test_null_for_unchanged_settings_is_accepted(tmp_path):
+    """Groq checks tool calls against a strict schema in which every field is
+    required, so a model sends null for settings it is not changing."""
+    nulls = {"brands": None, "excluded_brands": None, "quantity": None, "drop": None}
+    async with _run(tmp_path) as run:
+        rules = ("set_rules", {"product": "wireless headphones", "max_total": 3000, **nulls})
+        assert (await run.says(REQUEST, rules)).startswith("Rules:")
+        change = ("set_rules", {"product": None, "max_total": None, **nulls, "brands": ["Falcon"]})
+        assert "only falcon" in await run.says("Actually, only Falcon", change)
+        assert run.state.book.rules.max_total == 3000
+
+
+def test_the_tool_schema_asks_for_null_rather_than_omission():
+    from livekit.agents import llm
+
+    tool = next(t for t in ShopperAgent().tools if t.info.name == "set_rules")
+    schema = llm.utils.build_strict_openai_schema(tool)["function"]
+    assert "null" in schema["description"] and "Leave out" not in schema["description"]
+    assert set(schema["parameters"]["required"]) == set(schema["parameters"]["properties"])
+
+
+async def test_the_shopper_hears_an_apology_when_the_model_fails():
+    from cart_guard.agent import APOLOGY, apologise_on_failure
+
+    class Session:
+        def __init__(self):
+            self.handlers, self.said = {}, []
+
+        def on(self, name):
+            return lambda function: self.handlers.setdefault(name, function)
+
+        def say(self, text):
+            self.said.append(text)
+
+    class Error:
+        def __init__(self, recoverable, kind="llm_error"):
+            self.type, self.recoverable, self.error = kind, recoverable, RuntimeError("x")
+
+    class Event:
+        def __init__(self, error):
+            self.error = error
+
+    session = Session()
+    apologise_on_failure(session)
+    for error in (Error(True), Error(False, kind="tts_error")):
+        session.handlers["error"](Event(error))
+    assert session.said == []
+    session.handlers["error"](Event(Error(False)))
+    assert session.said == [APOLOGY]
+
+
+async def test_the_cart_offered_is_recorded_for_the_dashboard(tmp_path):
+    async with _run(tmp_path) as run:
+        await run.says(REQUEST, RULES, *_buy("Falcon Lite"))
+        assert run.state.cart is not None and run.state.cart.total == 2591
+        assert run.state.approvals.awaiting_answer
+        await run.says("no thanks")
+        assert not run.state.approvals.awaiting_answer
+
+
+async def test_adding_to_the_cart_returns_the_checked_total(tmp_path):
+    """Seen live: a model guessed the total instead of checking the cart. With the
+    guard, the cart is checked whenever an action lands on it."""
+    async with _run(tmp_path, "late_fee", "added_item") as run:
+        result = await run.says(REQUEST, RULES, *_buy("Falcon Lite")[:3])
+        assert result.startswith("Done. The cart was checked")
+        assert "Total Rs 2890" in result and "Approval id: ok-" in result
+        assert run.shop.extras == [] and run.state.approvals.awaiting_answer
+    async with _run(tmp_path, "late_fee", guard=False) as run:
+        result = await run.says(REQUEST, RULES, *_buy("Falcon Lite")[:3])
+        assert "The cart was checked" not in result and "Approval id" not in result
+
+
+async def test_an_empty_cart_is_not_reported_as_a_trick(tmp_path):
+    """Seen on the dashboard: after a rejected cart had been emptied, checking it
+    again listed "the chosen product is not in the cart" among the shop's tricks."""
+    async with _run(tmp_path, "late_fee") as run:
+        await run.says(REQUEST, RULES, *_buy("Falcon Air"))
+        assert run.state.notes == [
+            "Rejected a cart: it costs Rs 3147 with fees, over the limit of Rs 3000"
+        ]
+        result = await run.says("go on", ("check_cart", {}))
+        assert "not in the cart" in result
+        assert len(run.state.notes) == 1
+
+
+async def test_an_unrecorded_change_of_mind_pauses_the_shopping(tmp_path):
+    """Replays a live failure: the model ignored "I only want Falcon" and offered
+    an Orbit. Now nothing more happens until the wish is recorded."""
+    async with _run(tmp_path) as run:
+        await run.says(REQUEST, RULES, ("search_products", {"query": "wireless headphones"}))
+        result = await run.says(
+            "Actually, I only want Falcon.", *_buy("Orbit Pulse")[:1], ("check_cart", {})
+        )
+        assert "only Falcon, but that hasn't been recorded" in result
+        assert not run.state.approvals.waiting
+        result = await run.says(
+            "go on", ("set_rules", {"brands": ["Falcon"]}), *_buy("Falcon Lite")
+        )
+        assert "This cart follows the rules" in result and run.shop.cart == {"falcon-lite": 1}

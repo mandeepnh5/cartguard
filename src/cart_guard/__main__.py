@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import os
 import sys
-import urllib.request
+from pathlib import Path
 from typing import NoReturn
 
 from dotenv import load_dotenv
@@ -17,23 +17,37 @@ def _fail(message: str) -> NoReturn:
     raise SystemExit(1)
 
 
+def _edge_installed() -> bool:
+    folders = (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"))
+    return any(
+        Path(folder, "Microsoft", "Edge", "Application", "msedge.exe").is_file()
+        for folder in folders
+        if folder
+    )
+
+
 def check_setup(settings: Settings) -> None:
-    """Stop early, and say how to fix it, if the model cannot be reached."""
+    """Stop early, and say how to fix it, if something the session needs is missing."""
+    if not _edge_installed():
+        _fail("Microsoft Edge was not found. Install it from https://www.microsoft.com/edge")
+
+    from .speech import installed_voices
+
+    voices = installed_voices()
+    if not any(settings.voice.lower() in voice.lower() for voice in voices):
+        _fail(
+            f"TTS_VOICE '{settings.voice}' is not installed. "
+            f"Set TTS_VOICE in .env to one of: {', '.join(voices)}"
+        )
+
     if settings.provider != "ollama":
         if not settings.api_key:
             name = settings.provider.upper()
             _fail(f"LLM_PROVIDER is {settings.provider}, but {name}_API_KEY in .env is empty.")
         return
 
-    url = f"{settings.ollama_url.rstrip('/')}/models"
-    try:
-        with urllib.request.urlopen(url, timeout=5) as response:
-            models = {row["id"] for row in json.load(response)["data"] or []}
-    except OSError as error:
-        _fail(f"cannot reach Ollama at {url} ({error}).\n  Start the Ollama app and try again.")
-    if not models & {settings.model, f"{settings.model}:latest"}:
-        fix = r".\make model" if settings.model == "scout" else f"ollama pull {settings.model}"
-        _fail(f"Ollama has no model '{settings.model}'. Run: {fix}")
+    if problem := settings.ollama_problem():
+        _fail(problem)
 
 
 def main() -> None:

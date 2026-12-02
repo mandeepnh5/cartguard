@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -37,6 +39,8 @@ class Settings:
 
     whisper_model: str = "base.en"
     voice: str = "Zira"
+    # Off: only a yes typed or clicked on the dashboard approves a cart.
+    voice_approvals: bool = True
 
     # The tricks the demo shop plays.
     shop_tricks: frozenset[str] = frozenset({"added_item", "late_fee"})
@@ -45,7 +49,10 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         groq, gemini = _env("GROQ_API_KEY"), _env("GEMINI_API_KEY")
-        chosen = "groq" if groq else "gemini" if gemini else "ollama"
+        # Gemini first: in a voice test with the same recordings, its median time to
+        # first token was 2.6 s, against 14 s for Groq's free tier, which rations
+        # tokens per minute.
+        chosen = "gemini" if gemini else "groq" if groq else "ollama"
         provider = _env("LLM_PROVIDER", chosen).lower()
         if provider not in _DEFAULT_MODELS:
             raise ValueError(f"LLM_PROVIDER must be groq, gemini or ollama, not '{provider}'")
@@ -65,6 +72,8 @@ class Settings:
             ollama_url=_env("OLLAMA_URL", cls.ollama_url),
             whisper_model=_env("WHISPER_MODEL", cls.whisper_model),
             voice=_env("TTS_VOICE", cls.voice),
+            voice_approvals=_env("VOICE_APPROVALS", "on").lower()
+            not in ("off", "0", "false", "no"),
             shop_tricks=tricks,
             output_dir=_env("OUTPUT_DIR", cls.output_dir),
         )
@@ -80,10 +89,27 @@ class Settings:
             self.provider, "ollama"
         )
 
-    def backup(self) -> Settings | None:
-        """Another cloud model to switch to if this one fails or hits its limit."""
-        for provider in ("groq", "gemini"):
-            candidate = replace(self, provider=provider, model=_DEFAULT_MODELS[provider])
-            if provider != self.provider and candidate.api_key:
-                return candidate
+    def ollama_problem(self, *, timeout: float = 5.0) -> str | None:
+        """Why Ollama can't serve its model, or None if it can."""
+        url = f"{self.ollama_url.rstrip('/')}/models"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                models = {row["id"] for row in json.load(response)["data"] or []}
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return f"cannot reach Ollama at {url} ({error}).\n  Start the Ollama app and try again."
+        name = self.model if self.provider == "ollama" else _DEFAULT_MODELS["ollama"]
+        if not models & {name, f"{name}:latest"}:
+            fix = r".\make model" if name == "scout" else f"ollama pull {name}"
+            return f"Ollama has no model '{name}'. Run: {fix}"
         return None
+
+    def backups(self, *, ollama_ready: bool) -> list[Settings]:
+        """Models to switch to, in order, if this one fails or hits its limit:
+        the other cloud service with a key, then Ollama on this PC if it's ready."""
+        found = []
+        for provider in ("gemini", "groq", "ollama"):
+            candidate = replace(self, provider=provider, model=_DEFAULT_MODELS[provider])
+            usable = ollama_ready if provider == "ollama" else bool(candidate.api_key)
+            if provider != self.provider and usable:
+                found.append(candidate)
+        return found

@@ -118,3 +118,24 @@ def test_changing_the_rules_invalidates_the_approval(book):
     book.hear("okay, 2900 is fine")
     book.update(max_total=2900)
     assert "changed" in approvals.redeem(approval, CART)
+
+
+def test_in_typed_only_mode_only_a_typed_yes_counts(book):
+    """In a noisy room the microphone hears other people, so speech can't approve."""
+    approvals = Approvals(book, typed_only=True)
+    approval = approvals.propose(CART)
+    book.hear("yes, keep it")
+    assert "dashboard" in approvals.redeem(approval, CART)
+    book.hear("some chatter in the room")
+    assert approvals.awaiting_answer
+    book.hear("Yes, keep it.", typed=True)
+    assert approvals.redeem(approval, CART) is None
+
+
+def test_in_typed_only_mode_a_typed_no_cancels(book):
+    approvals = Approvals(book, typed_only=True)
+    approval = approvals.propose(CART)
+    book.hear("No, don't keep it.", typed=True)
+    assert approvals.redeem(approval, CART) is not None
+    book.hear("Yes, keep it.", typed=True)
+    assert approvals.redeem(approval, CART) is not None

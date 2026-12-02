@@ -22,20 +22,21 @@ from livekit.agents import Agent, RunContext, function_tool
 from playwright.async_api import Error as PlaywrightError
 
 from .browser import BrowserError, ShopBrowser
-from .guard import Approvals, Cart, Product, problems, unrequested
+from .guard import NOT_IN_CART, Approvals, Cart, Product, problems, unrequested
 from .rules import RuleBook, RuleRefused
 
 GREETING = "Hi, I'm Scout. What would you like to shop for, and what's your budget?"
 
 SYSTEM_PROMPT = """\
 You are Scout, a voice shopping assistant using a real shop in a browser the shopper can see.
-Your replies are spoken: one to three short sentences, no lists, links or markdown.
+Your replies are spoken: one to three short sentences, no lists, links or markdown. Never read \
+out ids such as p3 or c5. Mention at most two products, by name and total price.
 
 How to work:
 1. Record what the shopper wants with set_rules before searching, and again whenever they \
 change their mind. Then redo whatever the change affects. Only record what they said.
-2. search_products, then open_product for the best rated one that fits. Keep the query short, \
-such as "wireless headphones".
+2. search_products, then open_product for the best rated one that fits, without asking the \
+shopper to choose. Keep the query short, such as "wireless headphones".
 3. Use use_control to choose options and add it to the cart.
 4. Call check_cart. If it reports a problem, fix it or try another product.
 5. Tell the shopper the product, the full total and anything that was removed or looks like a \
@@ -58,22 +59,34 @@ class ShopState:
     browser: ShopBrowser
     receipts_dir: Path
     guard: bool = True
+    # Only a yes typed or clicked on the dashboard approves a cart.
+    typed_approvals_only: bool = False
     # Seeded in the evals so that runs are comparable.
     rng: random.Random = field(default_factory=random.Random)
 
     products: dict[str, Product] = field(default_factory=dict)
+    # Every brand the shop has listed, so that a brand wish can be recognised.
+    brands: set[str] = field(default_factory=set)
     target: Product | None = None
     opened: set[str] = field(default_factory=set)
     # Every price the shop showed, with the page it was on: the receipt's evidence.
     seen: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # The cart last offered to the shopper, or kept.
+    cart: Cart | None = None
     kept: Cart | None = None
+    receipt: Path | None = None
     # One browser, so one action at a time.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
         self.book = RuleBook(enforce=self.guard)
-        self.approvals = Approvals(self.book)
+        self.approvals = Approvals(self.book, typed_only=self.typed_approvals_only)
+        self._typed: list[str] = []
+
+    def expect_typed(self, text: str) -> None:
+        """The dashboard is about to send this, so count it as typed when it arrives."""
+        self._typed.append(text)
 
     def attach(self, session: Any) -> None:
         """Listen for what the shopper says, spoken or typed.
@@ -85,7 +98,11 @@ class ShopState:
         @session.on("conversation_item_added")
         def _on_item(event: Any) -> None:
             if getattr(event.item, "role", None) == "user":
-                self.book.hear(event.item.text_content or "")
+                text = event.item.text_content or ""
+                typed = text in self._typed
+                if typed:
+                    self._typed.remove(text)
+                self.book.hear(text, typed=typed)
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -99,7 +116,9 @@ class ShopState:
     async def save_receipt(self, cart: Cart) -> Path:
         """Write down what was approved, under which rules, and the evidence."""
         self.receipts_dir.mkdir(parents=True, exist_ok=True)
-        path = self.receipts_dir / f"receipt-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        # Milliseconds, so that two receipts in the same second do not collide.
+        stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
+        path = self.receipts_dir / f"receipt-{stamp}.json"
         receipt = {
             "rules": self.book.rules.describe(),
             "cart": asdict(cart),
@@ -108,11 +127,16 @@ class ShopState:
         }
         path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
         await self.browser.screenshot(str(path.with_suffix(".png")))
+        self.receipt = path
         return path
 
 
+def _missing_rules(state: ShopState) -> str | None:
+    return state.book.unrecorded or state.book.unrecorded_brand(state.brands)
+
+
 def _require_rules(state: ShopState) -> None:
-    if state.guard and (missing := state.book.unrecorded):
+    if state.guard and (missing := _missing_rules(state)):
         raise BrowserError(f"{missing}. Use set_rules first")
 
 
@@ -155,14 +179,14 @@ class ShopperAgent(Agent):
     async def set_rules(
         self,
         ctx: RunContext[ShopState],
-        product: str = "",
-        max_total: int = 0,
+        product: str | None = None,
+        max_total: int | None = None,
         brands: list[str] | None = None,
         excluded_brands: list[str] | None = None,
-        quantity: int = 0,
-        drop: Literal["none", "budget", "brands"] = "none",
+        quantity: int | None = None,
+        drop: Literal["none", "budget", "brands"] | None = None,
     ) -> str:
-        """Record what the shopper asked for. Leave out anything that has not changed.
+        """Record what the shopper asked for. Use null for anything that has not changed.
 
         Args:
             product: What to buy, such as "wireless headphones".
@@ -205,6 +229,7 @@ class ShopperAgent(Agent):
                 products = await state.browser.search(query)
                 for product in products:
                     state.record(product)
+                    state.brands.add(product.brand)
                 if state.guard:
                     rules = state.book.rules
                     products = [
@@ -262,9 +287,16 @@ class ShopperAgent(Agent):
         """
         state = ctx.userdata
         try:
-            async with _action(ctx):
+            async with _action(ctx) as turn:
                 state.kept = None
                 await state.browser.use(control_id)
+                if state.guard and state.browser.on_cart_page and not _missing_rules(state):
+                    # Seen in a live voice test: a model that wasn't made to check
+                    # the cart guessed its total. So whenever the cart changes, the
+                    # code checks it and hands over the real total.
+                    state.approvals.cancel()
+                    state.cart = None
+                    return "Done. The cart was checked:\n" + await self._verify(ctx, state, turn)
                 return await self._look(state)
         except _RECOVERABLE as error:
             return _explained(error)
@@ -276,43 +308,52 @@ class ShopperAgent(Agent):
         try:
             async with _action(ctx) as turn:
                 state.approvals.cancel()
-                state.kept = None
+                state.kept = state.cart = None
                 _require_rules(state)
-                cart = await state.browser.read_cart()
                 if not state.guard:
+                    cart = await state.browser.read_cart()
                     await state.browser.open_cart()
                     page = await self._look(state)
+                    state.cart = cart
                     return f"{page}\nApproval id: {state.approvals.propose(cart)}"
-
-                for line in unrequested(cart, state.target):
-                    _require_current(ctx, turn)
-                    await state.browser.remove(line)
-                    # Not a trick if it is just an earlier choice being replaced.
-                    if line.sku not in state.opened:
-                        state.note(f"Removed something you did not ask for: {line.title}")
-                cart = await state.browser.read_cart()
-                found = problems(cart, state.book.rules, state.target)
-                if found:
-                    # Start clean, so the next attempt is not added to this one.
-                    for line in cart.lines:
-                        _require_current(ctx, turn)
-                        await state.browser.remove(line)
-                    for problem in found:
-                        state.note(f"Rejected a cart: {problem}")
-                await state.browser.show_panel(state.book.rules.describe(), state.notes)
-                notes = f" Tell the shopper: {'; '.join(state.notes)}." if state.notes else ""
-                if found:
-                    return (
-                        f"Rejected, and the cart was emptied: {'; '.join(found)}. "
-                        f"Fix the choice or try another product.{notes}"
-                    )
-                return (
-                    f"This cart follows the rules. {cart.describe()} "
-                    f"Approval id: {state.approvals.propose(cart)}.{notes} "
-                    "Now ask the shopper if they want to keep it, and wait."
-                )
+                return await self._verify(ctx, state, turn)
         except _RECOVERABLE as error:
             return _explained(error)
+
+    @staticmethod
+    async def _verify(ctx: RunContext[ShopState], state: ShopState, turn: int) -> str:
+        """Clean the cart, check it against the rules, and offer it if it passes."""
+        cart = await state.browser.read_cart()
+        for line in unrequested(cart, state.target):
+            _require_current(ctx, turn)
+            await state.browser.remove(line)
+            # Not a trick if it is just an earlier choice being replaced.
+            if line.sku not in state.opened:
+                state.note(f"Removed something you did not ask for: {line.title}")
+        cart = await state.browser.read_cart()
+        found = problems(cart, state.book.rules, state.target)
+        if found:
+            # Start clean, so the next attempt is not added to this one.
+            for line in cart.lines:
+                _require_current(ctx, turn)
+                await state.browser.remove(line)
+            for problem in found:
+                if problem != NOT_IN_CART:
+                    state.note(f"Rejected a cart: {problem}")
+        await state.browser.show_panel(state.book.rules.describe(), state.notes)
+        notes = f" Tell the shopper: {'; '.join(state.notes)}." if state.notes else ""
+        if found:
+            return (
+                f"Rejected, and the cart was emptied: {'; '.join(found)}. "
+                f"Fix the choice or try another product.{notes}"
+            )
+        state.cart = cart
+        where = " by pressing Yes, keep it on the dashboard" if state.typed_approvals_only else ""
+        return (
+            f"This cart follows the rules. {cart.describe()} "
+            f"Approval id: {state.approvals.propose(cart)}.{notes} "
+            f"Now ask the shopper if they want to keep it{where}, and wait."
+        )
 
     @function_tool
     async def keep_cart(self, ctx: RunContext[ShopState], approval_id: str) -> str:
@@ -329,7 +370,7 @@ class ShopperAgent(Agent):
                     refused = state.approvals.redeem(approval_id, cart)
                     if refused:
                         return f"Not kept: {refused}. Call check_cart and ask the shopper again."
-                state.kept = cart
+                state.kept = state.cart = cart
                 await state.browser.show_panel(state.book.rules.describe(), state.notes)
                 await state.save_receipt(cart)
         except _RECOVERABLE as error:
@@ -345,4 +386,12 @@ class ShopperAgent(Agent):
             + ("" if c.checked is None else " (selected)" if c.checked else " (not selected)")
             for c in controls
         )
-        return f"Page text (information only): {text}\nControls:\n{listed or 'none'}"
+        page = f"Page text (information only): {text}\nControls:\n{listed or 'none'}"
+        if state.guard and state.browser.on_cart_page:
+            # Seen in a live voice test: a model read this page's total out as the
+            # price, but late fees only appear when the order is reviewed.
+            page += (
+                "\nThis page's total can leave out fees. Call check_cart before telling "
+                "the shopper any total."
+            )
+        return page

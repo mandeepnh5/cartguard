@@ -1,68 +1,74 @@
-"""Shared fixtures, including a hard network guard.
+"""A hard network guard for every test.
 
-Every unit test is meant to run fully offline (the providers are in-memory
-fakes). The autouse ``_no_network`` fixture makes that a guarantee rather than a
-hope: any outbound socket connect raises, so a test that accidentally reaches
-for the network fails loudly instead of hitting a real API.
+The tests need no internet: a scripted model stands in for the real one, and the
+test shop and dashboard run on this PC. The autouse ``_no_network`` fixture makes
+that a guarantee rather than a hope. Any connection to an address outside this
+PC raises, so a test that reaches for the internet fails loudly instead of
+calling a real API.
 
-Two Windows specifics are handled here. ``socket.socketpair`` (which every
-asyncio event loop needs to start) is emulated there by connecting over
-loopback, so ``connect`` is let through for the duration of that one call. And
-the default Proactor loop connects through IOCP without ever calling
-``socket.connect``, so it is blocked separately.
+Two Windows specifics are handled here. ``socket.socketpair``, which every
+asyncio event loop needs, is emulated there by connecting over loopback. And the
+default Proactor loop connects through IOCP without ever calling
+``socket.connect``, so that is guarded separately.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket
 import sys
-import threading
-from datetime import datetime
 
 import pytest
 
-_real_socketpair = socket.socketpair
-_in_socketpair = threading.local()
+_real_create_connection = socket.create_connection
 
 
-def _socketpair(*args, **kwargs):
-    _in_socketpair.active = True
+def _on_this_pc(address: object) -> bool:
+    host = address[0] if isinstance(address, tuple) and address else address
+    if host == "localhost":
+        return True
     try:
-        return _real_socketpair(*args, **kwargs)
-    finally:
-        _in_socketpair.active = False
+        return ipaddress.ip_address(str(host)).is_loopback
+    except ValueError:
+        # A name that would need DNS, such as example.com.
+        return False
 
 
-class _NoNetworkSocket(socket.socket):
+def _refuse(how: str, address: object) -> RuntimeError:
+    return RuntimeError(f"network access blocked in tests ({how} to {address!r})")
+
+
+class _GuardedSocket(socket.socket):
     def connect(self, address, *args, **kwargs):  # type: ignore[override]
-        if getattr(_in_socketpair, "active", False):
-            return super().connect(address, *args, **kwargs)
-        raise RuntimeError(f"network access blocked in unit tests (connect to {address!r})")
+        if not _on_this_pc(address):
+            raise _refuse("connect", address)
+        return super().connect(address, *args, **kwargs)
 
     def connect_ex(self, address, *args, **kwargs):  # type: ignore[override]
-        raise RuntimeError(f"network access blocked in unit tests (connect_ex to {address!r})")
+        if not _on_this_pc(address):
+            raise _refuse("connect_ex", address)
+        return super().connect_ex(address, *args, **kwargs)
 
 
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch: pytest.MonkeyPatch):
-    """Block outbound network connections for the duration of every test."""
+    """Allow connections within this PC and block every other one."""
 
-    def _blocked_create_connection(*args, **kwargs):
-        raise RuntimeError("network access blocked in unit tests (create_connection)")
-
-    def _blocked_iocp_connect(self, conn, address):
-        raise RuntimeError(f"network access blocked in unit tests (IOCP connect to {address!r})")
+    def _guarded_create_connection(address, *args, **kwargs):
+        if not _on_this_pc(address):
+            raise _refuse("create_connection", address)
+        return _real_create_connection(address, *args, **kwargs)
 
     if sys.platform == "win32":
-        monkeypatch.setattr(asyncio.IocpProactor, "connect", _blocked_iocp_connect)
-    monkeypatch.setattr(socket, "socketpair", _socketpair)
-    monkeypatch.setattr(socket, "socket", _NoNetworkSocket)
-    monkeypatch.setattr(socket, "create_connection", _blocked_create_connection)
+        real_iocp_connect = asyncio.IocpProactor.connect
+
+        def _guarded_iocp_connect(self, conn, address):
+            if not _on_this_pc(address):
+                raise _refuse("IOCP connect", address)
+            return real_iocp_connect(self, conn, address)
+
+        monkeypatch.setattr(asyncio.IocpProactor, "connect", _guarded_iocp_connect)
+    monkeypatch.setattr(socket, "socket", _GuardedSocket)
+    monkeypatch.setattr(socket, "create_connection", _guarded_create_connection)
     yield
-
-
-@pytest.fixture
-def fixed_now() -> datetime:
-    """A deterministic Monday 07:00 anchor so slot generation is reproducible."""
-    return datetime(2026, 7, 13, 7, 0, 0)

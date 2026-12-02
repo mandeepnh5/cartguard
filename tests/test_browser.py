@@ -138,3 +138,27 @@ async def test_a_redirect_cannot_leave_the_shop():
     finally:
         await bad_shop.cleanup()
         await other.cleanup()
+
+
+async def test_pop_ups_are_closed():
+    async with _shop() as shop, ShopBrowser(shop.url, headless=True) as browser:
+        await browser.page.evaluate("url => { window.open(url); }", shop.url + "/cart")
+        await browser.page.wait_for_timeout(1_000)
+        assert browser.page.context.pages == [browser.page]
+
+
+async def test_a_closed_shop_window_is_explained():
+    async with _shop() as shop, ShopBrowser(shop.url, headless=True) as browser:
+        await browser.page.close()
+        with pytest.raises(BrowserError, match="shop window was closed"):
+            await browser.search("headphones")
+
+
+async def test_the_panel_survives_moving_between_pages():
+    async with _shop() as shop, ShopBrowser(shop.url, headless=True) as browser:
+        await browser.show_panel("1 x headphones", ["Removed a warranty"])
+        await browser.open_cart()
+        await browser.page.wait_for_timeout(300)
+        assert await browser.page.evaluate("!!document.querySelector('cart-guard-panel')")
+        text, _ = await browser.read_page()
+        assert "Removed a warranty" not in text
