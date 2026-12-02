@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Keys
+.env
+.env.*
+!.env.example
+
+# What the app writes, including transcripts of what you say
+output/
+
+# Editors and Windows
+.idea/
+.vscode/
+Thumbs.db

@@ -1,0 +1,53 @@
+[project]
+name = "cartguard"
+version = "0.1.0"
+description = "A voice shopping agent whose rules are enforced by code, so websites find it harder to trick."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+keywords = ["voice-agent", "livekit", "web-agent", "playwright", "dark-patterns", "ai-safety"]
+
+dependencies = [
+    "aiohttp>=3.14",
+    "faster-whisper>=1.1",
+    "livekit-agents[openai,silero]>=1.6,<1.7",
+    "openai>=2.0,<3",
+    "playwright>=1.50",
+    "python-dotenv>=1.0",
+    # Text-to-speech: the voices built into Windows.
+    "winrt-runtime>=3.0",
+    "winrt-Windows.Foundation>=3.0",
+    "winrt-Windows.Foundation.Collections>=3.0",
+    "winrt-Windows.Media.SpeechSynthesis>=3.0",
+    "winrt-Windows.Storage.Streams>=3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cart_guard"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.6",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.uv]
+environments = ["sys_platform == 'win32'"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests", "evals"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "W"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-q"

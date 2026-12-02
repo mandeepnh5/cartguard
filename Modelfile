@@ -1,0 +1,7 @@
+# The model used when LLM_PROVIDER=ollama. Build it with: .\make model
+FROM qwen2.5:3b
+
+# A shopping session outgrows Ollama's default of 4,096 tokens, and Ollama then
+# drops the oldest text without warning. The API the app uses has no setting for
+# this, so it is set here.
+PARAMETER num_ctx 8192

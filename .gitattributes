@@ -1,0 +1,4 @@
+# Normalise line endings in the repo; check out natively.
+* text=auto
+# cmd.exe can misread labels in batch files that have LF endings.
+*.cmd text eol=crlf
